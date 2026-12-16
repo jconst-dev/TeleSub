@@ -1,0 +1,664 @@
+openapi: 3.1.0
+info:
+  title: TeleSub API
+  version: 1.0.0
+  description: |
+    JSON API of TeleSub, a self-hosted demonstration platform for TV subscription administration.
+    All money values are integer cents with an ISO currency (BRL only in v1). Invoices and payments are
+    demonstrations: no bank slip, card or PIX processing exists.
+
+    Authentication uses a same-origin HttpOnly session cookie. Every non-GET request must send the
+    `X-CSRF-Token` header (token from `GET /auth/csrf`, login or `GET /auth/session`). Financial operations
+    require an `Idempotency-Key` header (8–128 chars of `[A-Za-z0-9_:-]`): the same key with the same payload
+    replays the stored response (header `Idempotent-Replayed: true`); with a different payload it returns 409.
+
+    Resource updates documented as PUT (customers, catalog items, discounts, users) also accept PATCH with the
+    same body; `PUT /auth/password` and `PUT /admin/settings` are PUT only.
+servers:
+  - url: /api/v1
+security:
+  - session: []
+tags:
+  - name: auth
+  - name: customers
+  - name: catalog
+  - name: subscriptions
+  - name: billing
+  - name: admin
+  - name: reports
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: _telesub_session
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { type: integer } }
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    PerPage: { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+    Query: { name: q, in: query, schema: { type: string } }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, pattern: "^[A-Za-z0-9_:\\-]{8,128}$" }
+    CsrfToken: { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+  responses:
+    Error:
+      description: Error envelope (400/401/403/404/409/413/422/429/500/503)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NoContent: { description: No content }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, details, request_id]
+          properties:
+            code: { type: string, examples: [validation_failed, invalid_transition, idempotency_key_reused] }
+            message: { type: string }
+            details: { type: object }
+            request_id: { type: [string, "null"] }
+    Money:
+      type: object
+      required: [cents, currency]
+      properties:
+        cents: { type: integer }
+        currency: { type: string, enum: [BRL] }
+    PageMeta:
+      type: object
+      required: [page, per_page, total, total_pages]
+      properties:
+        page: { type: integer }
+        per_page: { type: integer }
+        total: { type: integer }
+        total_pages: { type: integer }
+        unread: { type: integer }
+    User:
+      type: object
+      required: [id, name, email, role, status, customer_id]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [admin, attendant, customer] }
+        status: { type: string, enum: [active, disabled] }
+        customer_id: { type: [integer, "null"] }
+        last_login_at: { type: [string, "null"], format: date-time }
+    SessionInfo:
+      type: object
+      required: [user, csrf_token]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        csrf_token: { type: string }
+        session:
+          type: object
+          properties:
+            expires_at: { type: string, format: date-time }
+    Customer:
+      type: object
+      required: [id, name, email, age, legacy_age, status, has_account, lock_version]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string }
+        age: { type: integer }
+        legacy_age: { type: boolean, description: true when only the legacy stored age is known }
+        birth_date: { type: [string, "null"], format: date }
+        status: { type: string, enum: [active, inactive] }
+        has_account: { type: boolean }
+        lock_version: { type: integer }
+        created_at: { type: string, format: date-time }
+        subscriptions: { type: array, items: { $ref: "#/components/schemas/SubscriptionSummary" } }
+        invoices: { type: array, items: { $ref: "#/components/schemas/Invoice" } }
+    CustomerInput:
+      type: object
+      properties:
+        customer:
+          type: object
+          properties:
+            name: { type: string }
+            email: { type: string }
+            age: { type: integer, minimum: 18 }
+            birth_date: { type: string, format: date }
+            status: { type: string, enum: [active, inactive] }
+            lock_version: { type: integer, description: required on update }
+    NamedRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+    PriceVersion:
+      type: object
+      required: [id, amount, starts_on, ends_on, source]
+      properties:
+        id: { type: integer }
+        amount: { $ref: "#/components/schemas/Money" }
+        starts_on: { type: string, format: date }
+        ends_on: { type: [string, "null"], format: date }
+        source: { type: string, enum: [catalog, legacy_migration, seed] }
+    CatalogItem:
+      type: object
+      required: [id, type, name, status, price, lock_version]
+      properties:
+        id: { type: integer }
+        type: { type: string, enum: [plan, pack, service] }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        status: { type: string, enum: [active, archived] }
+        price: { oneOf: [ { $ref: "#/components/schemas/Money" }, { type: "null" } ] }
+        lock_version: { type: integer }
+        category: { type: string, enum: [channel, addon] }
+        services: { type: array, items: { $ref: "#/components/schemas/NamedRef" } }
+        composition_version: { type: [integer, "null"] }
+        price_versions: { type: array, items: { $ref: "#/components/schemas/PriceVersion" } }
+        compositions:
+          type: array
+          items:
+            type: object
+            properties:
+              version: { type: integer }
+              starts_on: { type: string, format: date }
+              ends_on: { type: [string, "null"], format: date }
+              services: { type: array, items: { $ref: "#/components/schemas/NamedRef" } }
+    CatalogInput:
+      type: object
+      description: Body key is `plan`, `pack` or `service`. `price` is a decimal string (e.g. "49.90").
+      properties:
+        plan: { type: object, properties: { name: { type: string }, description: { type: string }, lock_version: { type: integer } } }
+        pack: { type: object, properties: { name: { type: string }, description: { type: string }, lock_version: { type: integer } } }
+        service: { type: object, properties: { name: { type: string }, description: { type: string }, category: { type: string, enum: [channel, addon] }, lock_version: { type: integer } } }
+        price: { type: string, pattern: "^\\d{1,7}(\\.\\d{1,2})?$" }
+        service_ids: { type: array, items: { type: integer } }
+    Discount:
+      type: object
+      required: [id, code, name, kind, scope_type, starts_on, status]
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [percent, fixed] }
+        percent_bp: { type: [integer, "null"], description: basis points (1000 = 10%) }
+        amount: { oneOf: [ { $ref: "#/components/schemas/Money" }, { type: "null" } ] }
+        scope_type: { type: string, enum: [all, SubscriptionPlan, Pack, AdditionalService] }
+        scope_id: { type: [integer, "null"] }
+        starts_on: { type: string, format: date }
+        ends_on: { type: [string, "null"], format: date }
+        status: { type: string, enum: [active, archived] }
+    QuoteRequest:
+      type: object
+      properties:
+        plan_id: { type: integer }
+        pack_id: { type: integer }
+        extra_ids: { type: array, items: { type: integer } }
+        discount_code: { type: string, description: honored for staff only }
+    Quote:
+      type: object
+      required: [lines, subtotal, discount, total, redundant_extras, fingerprint, valid_until]
+      properties:
+        lines:
+          type: array
+          items:
+            type: object
+            required: [kind, description, amount]
+            properties:
+              kind: { type: string, enum: [recurring, discount, adjustment] }
+              description: { type: string }
+              amount: { $ref: "#/components/schemas/Money" }
+        subtotal: { $ref: "#/components/schemas/Money" }
+        discount: { $ref: "#/components/schemas/Money" }
+        total: { $ref: "#/components/schemas/Money" }
+        redundant_extras: { type: array, items: { $ref: "#/components/schemas/NamedRef" } }
+        duplicate_extra_ids: { type: array, items: { type: integer } }
+        fingerprint: { type: string }
+        valid_until: { type: string, format: date-time }
+        notice: { type: string }
+    SubscriptionItem:
+      type: object
+      required: [id, kind, description, unit_price, starts_on, ends_on, price_source]
+      properties:
+        id: { type: integer }
+        kind: { type: string, enum: [plan, pack, extra] }
+        description: { type: string }
+        unit_price: { $ref: "#/components/schemas/Money" }
+        catalog_id: { type: integer }
+        included_services: { type: array, items: { $ref: "#/components/schemas/NamedRef" } }
+        starts_on: { type: string, format: date }
+        ends_on: { type: [string, "null"], format: date }
+        price_source: { type: string, enum: [catalog, legacy_migration] }
+    SubscriptionChange:
+      type: object
+      required: [id, action, status, effective_on]
+      properties:
+        id: { type: integer }
+        action: { type: string }
+        status: { type: string, enum: [applied, scheduled, discarded] }
+        effective_on: { type: string, format: date }
+        reason: { type: [string, "null"] }
+        payload: { type: object }
+        actor: { type: [string, "null"] }
+        actor_id: { type: [integer, "null"], description: "User who requested the change; null for system events." }
+        created_at: { type: string, format: date-time }
+    Adjustment:
+      type: object
+      required: [id, kind, description, amount, effective_on]
+      properties:
+        id: { type: integer }
+        kind: { type: string, enum: [proration_charge, proration_credit, credit_carryover] }
+        description: { type: string }
+        amount: { $ref: "#/components/schemas/Money" }
+        effective_on: { type: string, format: date }
+    SubscriptionSummary:
+      type: object
+      required: [id, customer_id, customer_name, status, recurring]
+      properties:
+        id: { type: integer }
+        customer_id: { type: integer }
+        customer_name: { type: string }
+        status: { type: string, enum: [pending, active, suspended, canceled] }
+        base:
+          oneOf:
+            - { type: "null" }
+            - type: object
+              properties:
+                kind: { type: string, enum: [plan, pack] }
+                name: { type: string }
+        recurring: { $ref: "#/components/schemas/Money" }
+        current_period_end: { type: [string, "null"], format: date }
+        activated_on: { type: [string, "null"], format: date }
+        canceled_on: { type: [string, "null"], format: date }
+        legacy_migrated: { type: boolean }
+    Subscription:
+      allOf:
+        - $ref: "#/components/schemas/SubscriptionSummary"
+        - type: object
+          required: [items, history, unbilled_adjustments]
+          properties:
+            anchor_on: { type: [string, "null"], format: date }
+            current_period_start: { type: [string, "null"], format: date }
+            suspended_on: { type: [string, "null"], format: date }
+            suspension_reason: { type: [string, "null"] }
+            cancellation_reason: { type: [string, "null"] }
+            discount: { oneOf: [ { $ref: "#/components/schemas/Discount" }, { type: "null" } ] }
+            items: { type: array, items: { $ref: "#/components/schemas/SubscriptionItem" } }
+            past_items: { type: array, items: { $ref: "#/components/schemas/SubscriptionItem" } }
+            scheduled_change: { oneOf: [ { $ref: "#/components/schemas/SubscriptionChange" }, { type: "null" } ] }
+            history: { type: array, items: { $ref: "#/components/schemas/SubscriptionChange" } }
+            unbilled_adjustments: { type: array, items: { $ref: "#/components/schemas/Adjustment" } }
+            legacy_total: { oneOf: [ { $ref: "#/components/schemas/Money" }, { type: "null" } ] }
+    SubscriptionCreate:
+      type: object
+      required: [customer_id]
+      properties:
+        customer_id: { type: integer }
+        plan_id: { type: integer }
+        pack_id: { type: integer }
+        extra_ids: { type: array, items: { type: integer } }
+        discount_code: { type: string }
+        activate: { type: boolean, default: true }
+        quote_fingerprint: { type: string, description: 409 quote_outdated when the catalog changed }
+    Invoice:
+      type: object
+      required: [id, number, kind, status, display_status, overdue, total, due_on, demonstration]
+      properties:
+        id: { type: integer }
+        number: { type: string }
+        kind: { type: string, enum: [recurring, final] }
+        customer_id: { type: integer }
+        subscription_id: { type: integer }
+        period_start: { type: string, format: date }
+        period_end: { type: string, format: date }
+        issued_on: { type: string, format: date }
+        due_on: { type: string, format: date }
+        status: { type: string, enum: [draft, open, paid, void] }
+        display_status: { type: string, enum: [draft, open, paid, void, overdue] }
+        overdue: { type: boolean }
+        subtotal: { $ref: "#/components/schemas/Money" }
+        discount: { $ref: "#/components/schemas/Money" }
+        adjustments: { $ref: "#/components/schemas/Money" }
+        total: { $ref: "#/components/schemas/Money" }
+        paid_at: { type: [string, "null"], format: date-time }
+        voided_at: { type: [string, "null"], format: date-time }
+        void_reason: { type: [string, "null"] }
+        demonstration: { type: boolean, const: true }
+        customer: { $ref: "#/components/schemas/NamedRef" }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string }
+              description: { type: string }
+              amount: { $ref: "#/components/schemas/Money" }
+        payments: { type: array, items: { $ref: "#/components/schemas/Payment" } }
+    Payment:
+      type: object
+      required: [id, invoice_id, status, amount, reference, simulated]
+      properties:
+        id: { type: integer }
+        invoice_id: { type: integer }
+        status: { type: string, enum: [pending, succeeded, failed] }
+        amount: { $ref: "#/components/schemas/Money" }
+        reference: { type: string }
+        failure_reason: { type: [string, "null"] }
+        processed_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        simulated: { type: boolean, const: true }
+    Notification:
+      type: object
+      required: [id, kind, title, body, read_at, created_at]
+      properties:
+        id: { type: integer }
+        kind: { type: string, enum: [invoice_issued, invoice_overdue, payment_succeeded, payment_failed, subscription_changed] }
+        title: { type: string }
+        body: { type: string }
+        data: { type: object }
+        read_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    AuditEvent:
+      type: object
+      required: [id, action, created_at]
+      properties:
+        id: { type: integer }
+        action: { type: string }
+        actor_id: { type: [integer, "null"] }
+        actor_role: { type: [string, "null"] }
+        target_type: { type: [string, "null"] }
+        target_id: { type: [integer, "null"] }
+        request_id: { type: [string, "null"] }
+        metadata: { type: object }
+        created_at: { type: string, format: date-time }
+    Settings:
+      type: object
+      required: [invoice_due_days, auto_suspend_enabled, suspension_grace_days, billing_catch_up_limit]
+      properties:
+        invoice_due_days: { type: integer, minimum: 1, maximum: 60 }
+        auto_suspend_enabled: { type: boolean }
+        suspension_grace_days: { type: integer, minimum: 0, maximum: 120 }
+        billing_catch_up_limit: { type: integer, minimum: 1, maximum: 24 }
+        updated_at: { type: string, format: date-time }
+    ReportSummary:
+      type: object
+      required: [reference_date, from, to, mrr_cents, active_contracts, average_ticket_cents, received_cents, churn, delinquency, invoices_by_status, top_products, base_evolution]
+      properties:
+        reference_date: { type: string, format: date }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        currency: { type: string }
+        mrr_cents: { type: integer }
+        active_contracts: { type: integer }
+        average_ticket_cents: { type: integer }
+        received_cents: { type: integer }
+        churn:
+          type: object
+          properties:
+            starting_base: { type: integer }
+            canceled: { type: integer }
+            rate_bp: { type: integer }
+        delinquency:
+          type: object
+          properties:
+            overdue_invoices: { type: integer }
+            overdue_cents: { type: integer }
+        invoices_by_status:
+          type: array
+          items: { type: object, properties: { status: { type: string }, count: { type: integer }, total_cents: { type: integer } } }
+        top_products:
+          type: array
+          items: { type: object, properties: { kind: { type: string }, id: { type: integer }, name: { type: string }, active_contracts: { type: integer } } }
+        base_evolution:
+          type: array
+          items: { type: object, properties: { month_end: { type: string, format: date }, active_contracts: { type: integer } } }
+    Paged:
+      type: object
+      required: [data, meta]
+      properties:
+        data: { type: array, items: {} }
+        meta: { $ref: "#/components/schemas/PageMeta" }
+
+paths:
+  /health/live:
+    get: { tags: [admin], security: [], summary: Liveness, responses: { "200": { description: ok } } }
+  /health/ready:
+    get: { tags: [admin], security: [], summary: Readiness (database and migrations), responses: { "200": { description: ok }, "503": { description: unavailable } } }
+
+  /auth/csrf:
+    get:
+      tags: [auth]
+      security: []
+      summary: Get a CSRF token
+      responses: { "200": { description: token, content: { application/json: { schema: { type: object, properties: { csrf_token: { type: string } } } } } } }
+  /auth/login:
+    post:
+      tags: [auth]
+      security: []
+      parameters: [ { $ref: "#/components/parameters/CsrfToken" } ]
+      requestBody: { content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      responses:
+        "200": { description: signed in, content: { application/json: { schema: { $ref: "#/components/schemas/SessionInfo" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /auth/session:
+    get:
+      tags: [auth]
+      responses: { "200": { description: current session, content: { application/json: { schema: { $ref: "#/components/schemas/SessionInfo" } } } }, "401": { $ref: "#/components/responses/Error" } }
+    delete:
+      tags: [auth]
+      summary: Log out (revokes the server-side session)
+      responses: { "204": { $ref: "#/components/responses/NoContent" } }
+  /auth/password:
+    put:
+      tags: [auth]
+      requestBody: { content: { application/json: { schema: { type: object, required: [current_password, new_password], properties: { current_password: { type: string }, new_password: { type: string, minLength: 12 } } } } } }
+      responses: { "204": { $ref: "#/components/responses/NoContent" }, "422": { $ref: "#/components/responses/Error" } }
+  /auth/sessions:
+    get: { tags: [auth], summary: List own live sessions, responses: { "200": { description: sessions } } }
+  /auth/sessions/{id}:
+    delete: { tags: [auth], parameters: [ { $ref: "#/components/parameters/Id" } ], responses: { "204": { $ref: "#/components/responses/NoContent" } } }
+
+  /customers:
+    get:
+      tags: [customers]
+      parameters: [ { $ref: "#/components/parameters/Query" }, { $ref: "#/components/parameters/Page" }, { $ref: "#/components/parameters/PerPage" }, { name: status, in: query, schema: { type: string, enum: [active, inactive] } } ]
+      responses: { "200": { description: page of customers, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/Paged" }, { properties: { data: { items: { $ref: "#/components/schemas/Customer" } } } } ] } } } } }
+    post:
+      tags: [customers]
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/CustomerInput" } } } }
+      responses: { "201": { description: created, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } }, "422": { $ref: "#/components/responses/Error" } }
+  /customers/{id}:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [customers], responses: { "200": { description: customer with history, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } } } }
+    put: { tags: [customers], requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/CustomerInput" } } } }, responses: { "200": { description: updated }, "409": { $ref: "#/components/responses/Error" } } }
+    delete: { tags: [customers], summary: Delete a customer without history (otherwise 409), responses: { "204": { $ref: "#/components/responses/NoContent" }, "409": { $ref: "#/components/responses/Error" } } }
+
+  /plans: &catalogCollection
+    get:
+      tags: [catalog]
+      parameters: [ { $ref: "#/components/parameters/Query" }, { $ref: "#/components/parameters/Page" }, { $ref: "#/components/parameters/PerPage" }, { name: status, in: query, schema: { type: string } } ]
+      responses: { "200": { description: page of items, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/Paged" }, { properties: { data: { items: { $ref: "#/components/schemas/CatalogItem" } } } } ] } } } } }
+    post:
+      tags: [catalog]
+      summary: Create item with its first price (admin)
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/CatalogInput" } } } }
+      responses: { "201": { description: created, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogItem" } } } }, "422": { $ref: "#/components/responses/Error" } }
+  /plans/{id}: &catalogMember
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [catalog], responses: { "200": { description: item with price history, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogItem" } } } } } }
+    put: { tags: [catalog], requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/CatalogInput" } } } }, responses: { "200": { description: updated } } }
+    delete: { tags: [catalog], summary: Delete only if never referenced (otherwise 409 item_referenced), responses: { "204": { $ref: "#/components/responses/NoContent" }, "409": { $ref: "#/components/responses/Error" } } }
+  /plans/{id}/archive: &catalogArchive
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post: { tags: [catalog], responses: { "200": { description: archived } } }
+  /plans/{id}/restore: &catalogRestore
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post: { tags: [catalog], responses: { "200": { description: active again } } }
+  /plans/{id}/prices: &catalogPrices
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post:
+      tags: [catalog]
+      summary: Publish an immutable price version (not retroactive)
+      requestBody: { content: { application/json: { schema: { type: object, required: [price], properties: { price: { type: string }, starts_on: { type: string, format: date } } } } } }
+      responses: { "201": { description: published }, "409": { $ref: "#/components/responses/Error" }, "422": { $ref: "#/components/responses/Error" } }
+  /packs: *catalogCollection
+  /packs/{id}: *catalogMember
+  /packs/{id}/archive: *catalogArchive
+  /packs/{id}/restore: *catalogRestore
+  /packs/{id}/prices: *catalogPrices
+  /packs/{id}/compositions:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post:
+      tags: [catalog]
+      summary: Publish a new pack composition version
+      requestBody: { content: { application/json: { schema: { type: object, properties: { service_ids: { type: array, items: { type: integer } }, starts_on: { type: string, format: date } } } } } }
+      responses: { "201": { description: published }, "409": { $ref: "#/components/responses/Error" }, "422": { $ref: "#/components/responses/Error" } }
+  /services: *catalogCollection
+  /services/{id}: *catalogMember
+  /services/{id}/archive: *catalogArchive
+  /services/{id}/restore: *catalogRestore
+  /services/{id}/prices: *catalogPrices
+
+  /discounts:
+    get: { tags: [catalog], responses: { "200": { description: page of discounts } } }
+    post: { tags: [catalog], summary: "Create (admin). Body discount: {code, name, kind, percent_bp | amount, scope_type, scope_id, starts_on, ends_on}", responses: { "201": { description: created, content: { application/json: { schema: { $ref: "#/components/schemas/Discount" } } } } } }
+  /discounts/{id}:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [catalog], responses: { "200": { description: discount, content: { application/json: { schema: { $ref: "#/components/schemas/Discount" } } } } } }
+    put: { tags: [catalog], summary: Only name, ends_on and status can change, responses: { "200": { description: updated } } }
+
+  /quote:
+    post:
+      tags: [subscriptions]
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/QuoteRequest" } } } }
+      responses: { "200": { description: quote, content: { application/json: { schema: { $ref: "#/components/schemas/Quote" } } } }, "422": { $ref: "#/components/responses/Error" } }
+
+  /subscriptions:
+    get:
+      tags: [subscriptions]
+      parameters: [ { $ref: "#/components/parameters/Query" }, { $ref: "#/components/parameters/Page" }, { $ref: "#/components/parameters/PerPage" }, { name: status, in: query, schema: { type: string } }, { name: customer_id, in: query, schema: { type: integer } } ]
+      responses: { "200": { description: page, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/Paged" }, { properties: { data: { items: { $ref: "#/components/schemas/SubscriptionSummary" } } } } ] } } } } }
+    post:
+      tags: [subscriptions]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/SubscriptionCreate" } } } }
+      responses:
+        "201": { description: created (and activated unless activate=false), content: { application/json: { schema: { $ref: "#/components/schemas/Subscription" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /subscriptions/{id}:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [subscriptions], responses: { "200": { description: detail, content: { application/json: { schema: { $ref: "#/components/schemas/Subscription" } } } } } }
+  /subscriptions/{id}/activate:
+    parameters: [ { $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/IdempotencyKey" } ]
+    post: { tags: [subscriptions], responses: { "200": { description: activated }, "409": { $ref: "#/components/responses/Error" } } }
+  /subscriptions/{id}/change:
+    parameters: [ { $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/IdempotencyKey" } ]
+    post:
+      tags: [subscriptions]
+      summary: Change plan/pack/extras immediately (staff, prorated) or at the next cycle
+      requestBody: { content: { application/json: { schema: { type: object, required: [timing], properties: { timing: { type: string, enum: [immediate, next_cycle] }, plan_id: { type: integer }, pack_id: { type: integer }, extra_ids: { type: array, items: { type: integer } }, reason: { type: string } } } } } }
+      responses: { "200": { description: changed or scheduled }, "409": { $ref: "#/components/responses/Error" }, "422": { $ref: "#/components/responses/Error" } }
+  /subscriptions/{id}/cancel:
+    parameters: [ { $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/IdempotencyKey" } ]
+    post:
+      tags: [subscriptions]
+      requestBody: { content: { application/json: { schema: { type: object, required: [at, reason], properties: { at: { type: string, enum: [now, period_end] }, reason: { type: string } } } } } }
+      responses: { "200": { description: canceled or scheduled }, "409": { $ref: "#/components/responses/Error" } }
+  /subscriptions/{id}/suspend:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post: { tags: [subscriptions], requestBody: { content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }, responses: { "200": { description: suspended }, "409": { $ref: "#/components/responses/Error" } } }
+  /subscriptions/{id}/reactivate:
+    parameters: [ { $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/IdempotencyKey" } ]
+    post: { tags: [subscriptions], responses: { "200": { description: reactivated }, "409": { description: overdue_invoices, cancellation_due or invalid_transition } } }
+  /subscriptions/{id}/scheduled_change:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    delete: { tags: [subscriptions], summary: Discard the scheduled change or cancellation, responses: { "200": { description: discarded } } }
+
+  /invoices:
+    get:
+      tags: [billing]
+      parameters: [ { $ref: "#/components/parameters/Page" }, { $ref: "#/components/parameters/PerPage" }, { name: status, in: query, schema: { type: string, enum: [draft, open, paid, void, overdue] } }, { name: customer_id, in: query, schema: { type: integer } }, { name: subscription_id, in: query, schema: { type: integer } }, { name: from, in: query, schema: { type: string, format: date } }, { name: to, in: query, schema: { type: string, format: date } } ]
+      responses: { "200": { description: page, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/Paged" }, { properties: { data: { items: { $ref: "#/components/schemas/Invoice" } } } } ] } } } } }
+  /invoices/billing_runs:
+    post: { tags: [billing], parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ], summary: Queue a billing run now (admin), responses: { "202": { description: "billing run queued: { status: enqueued, job_id }" } } }
+  /invoices/{id}:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [billing], responses: { "200": { description: invoice with lines and payments, content: { application/json: { schema: { $ref: "#/components/schemas/Invoice" } } } } } }
+  /invoices/{id}/pdf:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [billing], summary: Demonstration PDF from persisted data, responses: { "200": { description: PDF, content: { application/pdf: {} } } } }
+  /invoices/{id}/pay:
+    parameters: [ { $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/IdempotencyKey" } ]
+    post:
+      tags: [billing]
+      summary: Simulated full payment with an explicit outcome
+      requestBody: { content: { application/json: { schema: { type: object, required: [outcome, amount_cents], properties: { outcome: { type: string, enum: [succeeded, failed, pending] }, amount_cents: { type: integer } } } } } }
+      responses: { "201": { description: payment, content: { application/json: { schema: { $ref: "#/components/schemas/Payment" } } } }, "409": { $ref: "#/components/responses/Error" }, "422": { $ref: "#/components/responses/Error" } }
+  /invoices/{id}/void:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post: { tags: [billing], summary: Void an unpaid invoice (admin), requestBody: { content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }, responses: { "200": { description: voided }, "409": { $ref: "#/components/responses/Error" } } }
+  /payments:
+    get: { tags: [billing], parameters: [ { name: status, in: query, schema: { type: string } }, { name: invoice_id, in: query, schema: { type: integer } } ], responses: { "200": { description: page of payments } } }
+  /payments/{id}/resolve:
+    parameters: [ { $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/IdempotencyKey" } ]
+    post: { tags: [billing], requestBody: { content: { application/json: { schema: { type: object, required: [outcome], properties: { outcome: { type: string, enum: [succeeded, failed] } } } } } }, responses: { "200": { description: resolved } } }
+
+  /notifications:
+    get: { tags: [customers], parameters: [ { name: unread, in: query, schema: { type: boolean } } ], responses: { "200": { description: page with meta.unread } } }
+  /notifications/read_all:
+    post: { tags: [customers], responses: { "200": { description: count updated } } }
+  /notifications/{id}/read:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post: { tags: [customers], responses: { "200": { description: notification, content: { application/json: { schema: { $ref: "#/components/schemas/Notification" } } } } } }
+
+  /users:
+    get: { tags: [admin], responses: { "200": { description: page of users } } }
+    post: { tags: [admin], summary: "Create account. Body user: {name, email, role, customer_id, password}", responses: { "201": { description: created, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } } } }
+  /users/{id}:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    get: { tags: [admin], responses: { "200": { description: user, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } } } }
+    put: { tags: [admin], summary: "Update another account. Body user: {name, role, status, password}", responses: { "200": { description: updated } } }
+
+  /admin/settings:
+    get: { tags: [admin], responses: { "200": { description: settings, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } } } }
+    put: { tags: [admin], requestBody: { content: { application/json: { schema: { type: object, properties: { settings: { $ref: "#/components/schemas/Settings" } } } } } }, responses: { "200": { description: updated } } }
+  /admin/audit_events:
+    get: { tags: [admin], parameters: [ { name: action_name, in: query, schema: { type: string } }, { name: target_type, in: query, schema: { type: string } }, { name: target_id, in: query, schema: { type: integer } }, { name: actor_id, in: query, schema: { type: integer } } ], responses: { "200": { description: page of audit events } } }
+  /admin/failed_jobs:
+    get: { tags: [admin], responses: { "200": { description: page of failed jobs } } }
+  /admin/failed_jobs/{id}/retry:
+    parameters: [ { $ref: "#/components/parameters/Id" } ]
+    post: { tags: [admin], responses: { "202": { description: requeued } } }
+  /admin/reconciliation:
+    get: { tags: [admin], responses: { "200": { description: migration reconciliation entries } } }
+  /admin/metrics:
+    get:
+      tags: [admin]
+      summary: Worker heartbeat, queue sizes and last billing run (admin only)
+      responses:
+        "200":
+          description: operational snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [worker, jobs, billing]
+                properties:
+                  worker: { type: object, properties: { alive: { type: boolean }, last_heartbeat_at: { type: [string, "null"], format: date-time } } }
+                  jobs: { type: object, properties: { ready: { type: integer }, scheduled: { type: integer }, failed: { type: integer }, oldest_ready_seconds: { type: [integer, "null"] } } }
+                  billing: { type: object, properties: { last_run_at: { type: [string, "null"], format: date-time }, last_run: { type: [object, "null"] } } }
+
+  /reports/summary:
+    get:
+      tags: [reports]
+      parameters: [ { name: from, in: query, schema: { type: string, format: date } }, { name: to, in: query, schema: { type: string, format: date } } ]
+      responses: { "200": { description: indicators, content: { application/json: { schema: { $ref: "#/components/schemas/ReportSummary" } } } } }
+  /reports/export:
+    get:
+      tags: [reports]
+      parameters: [ { name: report, in: query, required: true, schema: { type: string, enum: [summary, invoices] } }, { name: format_type, in: query, schema: { type: string, enum: [csv, pdf] } }, { name: from, in: query, schema: { type: string, format: date } }, { name: to, in: query, schema: { type: string, format: date } } ]
+      responses: { "200": { description: file, content: { text/csv: {}, application/pdf: {} } } }
