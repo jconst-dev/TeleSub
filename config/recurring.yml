@@ -1,10 +1,25 @@
-# production:
-#   periodic_cleanup:
-#     class: CleanSoftDeletedRecordsJob
-#     queue: background
-#     args: [ 1000, { batch_size: 500 } ]
-#     schedule: every hour
-#   periodic_command:
-#     command: "SoftDeletedRecord.due.delete_all"
-#     priority: 2
-#     schedule: at 5am every day
+# Solid Queue recurring tasks (run by the scheduler inside `bin/jobs`).
+# Times are in the application time zone (America/Sao_Paulo).
+default: &default
+  # Hourly: idempotent catch-up, so an interrupted run is completed within
+  # the hour. A sweep with nothing due takes milliseconds.
+  billing_run:
+    class: BillingRunJob
+    queue: billing
+    schedule: every hour at minute 5
+  overdue_scan:
+    class: OverdueScanJob
+    queue: billing
+    schedule: every day at 2:00am
+  maintenance:
+    class: MaintenanceJob
+    schedule: every day at 3:30am
+  solid_queue_cleanup:
+    command: "SolidQueue::Job.clear_finished_in_batches(sleep_between_batches: 0.3)"
+    schedule: every hour at minute 12
+
+development:
+  <<: *default
+
+production:
+  <<: *default

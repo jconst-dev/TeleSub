@@ -1,6 +1,6 @@
 class SubscriptionPlan < ApplicationRecord
-    validates :name, presence: true, uniqueness: true
-    validates :price, presence: true
+  include CatalogItem
 
-    has_many :signatures
+  has_many :subscriptions, dependent: :restrict_with_exception
+  validates :description, length: { maximum: 255 }
 end
