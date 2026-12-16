@@ -1,0 +1,17 @@
+{
+  "ignored_warnings": [
+    {
+      "fingerprint": "9ec287bc9ea084e79378fcbfc265c8e67af0a4b3c4caeba2704f61cd6700be9b",
+      "check_name": "PermitAttributes",
+      "file": "app/controllers/api/v1/users_controller.rb",
+      "note": "Admin-only account creation (UserPolicy#create? = admin). Assigning role is the purpose of this endpoint; covered by test/integration/authorization_test.rb."
+    },
+    {
+      "fingerprint": "d73cd796706245bc9a99691b850138588a95c0a7d7562c863ccc3e689237878f",
+      "check_name": "PermitAttributes",
+      "file": "app/controllers/api/v1/users_controller.rb",
+      "note": "Admin-only account update; UserPolicy#update? forbids changing one's own account, preventing self-elevation. Covered by authorization tests."
+    }
+  ],
+  "brakeman_version": "pinned-by-Gemfile.lock"
+}
